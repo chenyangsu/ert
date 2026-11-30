@@ -6,6 +6,7 @@ import ssl
 import subprocess
 import sys
 from pathlib import Path
+from pwd import getpwuid
 from unittest.mock import DEFAULT, patch
 
 import pytest
@@ -153,6 +154,57 @@ def test_that_init_service_raises_and_keeps_connection_file_while_server_lock_is
     assert connection_info_file.read_text(encoding="utf-8") == connection_info_json
 
 
+@patch("ert.services.ert_server_controller._Proc")
+def test_that_server_already_running_error_names_the_lock_file_and_its_creator(
+    server_process_mock, change_to_tmpdir
+):
+    lock_file = Path("ert_server.lock").absolute()
+    server_lock_of_other_process = FileLock(lock_file)
+    server_lock_of_other_process.acquire(timeout=0)
+
+    try:
+        with pytest.raises(ServerAlreadyRunningError) as err:
+            ErtServerController.init_service(project=lock_file.parent)
+    finally:
+        server_lock_of_other_process.release()
+
+    server_process_mock.assert_not_called()
+    assert str(lock_file) in str(err.value)
+    assert f"(created by user {getpwuid(os.getuid()).pw_name})" in str(err.value)
+
+
+@patch("ert.services.ert_server_controller._Proc")
+def test_that_server_lock_permission_error_names_the_lock_file_and_its_creator(
+    server_process_mock, change_to_tmpdir
+):
+    lock_file = Path("ert_server.lock").absolute()
+    lock_file.touch()
+    lock_file.chmod(0o444)
+
+    with pytest.raises(PermissionError) as err:
+        ErtServerController.init_service(project=lock_file.parent)
+
+    server_process_mock.assert_not_called()
+    assert str(lock_file) in str(err.value)
+    assert f"(created by user {getpwuid(os.getuid()).pw_name})" in str(err.value)
+
+
+@patch("ert.services.ert_server_controller.getpwuid", side_effect=KeyError)
+@patch("ert.services.ert_server_controller._Proc")
+def test_that_lock_file_creator_without_a_user_name_is_reported_by_uid(
+    server_process_mock, getpwuid_mock, change_to_tmpdir
+):
+    lock_file = Path("ert_server.lock").absolute()
+    lock_file.touch()
+    lock_file.chmod(0o444)
+
+    with pytest.raises(PermissionError) as err:
+        ErtServerController.init_service(project=lock_file.parent)
+
+    server_process_mock.assert_not_called()
+    assert f"(created by user {os.getuid()})" in str(err.value)
+
+
 def _start_competing_server(project, start, stop, results):
     results.put(("ready", os.getpid()))
     if not start.wait(30):
@@ -225,6 +277,41 @@ def test_that_server_lock_can_be_reacquired_after_server_shutdown(
 
     with ErtServerController.init_service(project=Path().absolute()):
         assert server_process_mock.call_count == 2
+
+
+@patch("ert.services.ert_server_controller._Proc")
+def test_that_server_lock_file_is_deleted_before_the_server_lock_is_released(
+    server_process_mock, change_to_tmpdir
+):
+    lock_file = Path("ert_server.lock").absolute()
+    lock_file_existed_on_release = []
+    release = FileLock.release
+
+    def record_whether_lock_file_exists_then_release(self, *args, **kwargs):
+        # FileLocks left over from other tests are released when garbage collected
+        if Path(self.lock_file) == lock_file:
+            lock_file_existed_on_release.append(lock_file.exists())
+        return release(self, *args, **kwargs)
+
+    with (
+        patch.object(FileLock, "release", record_whether_lock_file_exists_then_release),
+        ErtServerController.init_service(project=lock_file.parent),
+    ):
+        assert lock_file.exists()
+
+    assert lock_file_existed_on_release
+    assert not any(lock_file_existed_on_release)
+    assert not lock_file.exists()
+
+
+@patch("ert.services.ert_server_controller._Proc", side_effect=RuntimeError("boom"))
+def test_that_server_lock_file_is_deleted_when_the_server_fails_to_start(
+    server_process_mock, change_to_tmpdir
+):
+    with pytest.raises(RuntimeError, match="boom"):
+        ErtServerController.init_service(project=Path().absolute())
+
+    assert not Path("ert_server.lock").exists()
 
 
 @pytest.mark.slow

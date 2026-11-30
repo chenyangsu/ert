@@ -12,6 +12,7 @@ import types
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from pathlib import Path
+from pwd import getpwuid
 from select import PIPE_BUF, select
 from subprocess import Popen, TimeoutExpired
 from tempfile import NamedTemporaryFile
@@ -244,18 +245,43 @@ _ERT_SERVER_LOCK_FILE = "ert_server.lock"
 _ERT_SERVER_EXECUTABLE_FILE = str(Path(__file__).parent / "_ert_server_main.py")
 
 
+def _describe_lock_file(lock_file: Path) -> str:
+    try:
+        creator_uid = lock_file.stat().st_uid
+    except OSError:
+        return f"the lock file {lock_file}"
+    try:
+        creator = getpwuid(creator_uid).pw_name
+    except KeyError:
+        creator = str(creator_uid)
+    return f"the lock file {lock_file} (created by user {creator})"
+
+
 def _acquire_server_lock(project: Path) -> FileLock:
-    server_lock = FileLock(project / _ERT_SERVER_LOCK_FILE)
+    lock_file = project / _ERT_SERVER_LOCK_FILE
+    server_lock = FileLock(lock_file)
     try:
         server_lock.acquire(timeout=0)
     except Timeout as err:
-        logger.warning(
-            f"Can not start a server, another process holds {server_lock.lock_file}"
+        message = (
+            f"Server already running for project at {project}: "
+            f"another process holds {_describe_lock_file(lock_file)}"
         )
-        raise ServerAlreadyRunningError(
-            f"Server already running for project at {project}"
+        logger.error(message)
+        raise ServerAlreadyRunningError(message) from err
+    except PermissionError as err:
+        raise PermissionError(
+            err.errno, f"Permission denied for {_describe_lock_file(lock_file)}"
         ) from err
     return server_lock
+
+
+def _release_server_lock(server_lock: FileLock) -> None:
+    # Delete the lock file before releasing the lock, so that no other process
+    # can lock the file just before it is deleted.
+    with contextlib.suppress(OSError):
+        Path(server_lock.lock_file).unlink()
+    server_lock.release()
 
 
 class ErtServerContext:
@@ -409,7 +435,7 @@ class ErtServerController:
         error_code = self._thread_that_starts_server_process.shutdown()
         self._thread_that_starts_server_process = None
         if self._server_lock is not None:
-            self._server_lock.release()
+            _release_server_lock(self._server_lock)
             self._server_lock = None
 
         return error_code
@@ -481,7 +507,7 @@ class ErtServerController:
                 logging_config=logging_config,
             )
         except BaseException:
-            server_lock.release()
+            _release_server_lock(server_lock)
             raise
         obj._server_lock = server_lock
         if obj._thread_that_starts_server_process is not None:
